@@ -1,0 +1,30 @@
+name: Build AM Tuner V3 (Windows EXE & VST3)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone JUCE 8.0.4
+        run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64
+
+      - name: Build Release (Standalone EXE + VST3)
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload AM Tuner V3 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AM-Tuner-V3-Windows
+          path: |
+            build/AMTunerV3Pro_artefacts/Release/Standalone/AM Tuner V3.exe
+            build/AMTunerV3Pro_artefacts/Release/VST3/AM Tuner V3.vst3
