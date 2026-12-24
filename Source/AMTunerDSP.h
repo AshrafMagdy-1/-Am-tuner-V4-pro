@@ -102,7 +102,6 @@ public:
     int getTauMax() const { return tauMax * 2; }
 
     inline float filterForDetection(float x) {
-        // High-pass ~60Hz to remove rumble/DC + low-pass to tame sibilance
         const float hp = 0.985f * (hpState + x - hpPrevIn);
         hpPrevIn = x;
         hpState = hp;
@@ -168,9 +167,9 @@ public:
 
         const float conf = std::max(0.0f, std::min(1.0f, 1.0f - cmndf[static_cast<size_t>(tauStar)]));
         if (isVoiced) {
-            if (conf < 0.50f) { isVoiced = false; lastValidFreq = 0.0; return false; }
+            if (conf < 0.48f) { isVoiced = false; lastValidFreq = 0.0; return false; }
         } else {
-            if (conf < 0.72f) return false;
+            if (conf < 0.68f) return false;
             isVoiced = true;
         }
 
@@ -188,7 +187,6 @@ public:
 
         double candidate = detSampleRate / std::max(1.0, tauHat);
 
-        // Octave-jump guard
         if (lastValidFreq > 20.0 && conf < 0.90f) {
             const double ratio = candidate / lastValidFreq;
             if (ratio > 1.85 && ratio < 2.15) candidate *= 0.5;
@@ -211,7 +209,9 @@ private:
     std::vector<float> winBuf, cmndf;
 };
 
-// High-quality stereo-linked pitch correction engine (zero clicks, zero dropouts)
+// Single-Voice Pitch-Synchronous Auto-Tune Engine
+// Uses ONE read playhead with phase-matched single-period splice crossfades ONLY when needed:
+// -> Zero double-voice, zero chorus, zero flanging, tight & natural pitch lock!
 class AMTunerDSP {
 public:
     static constexpr int RING_SIZE = YinPitchTracker::RING_SIZE;
@@ -229,8 +229,13 @@ public:
 
         currentT0 = sampleRate / 220.0;
         smoothT0 = currentT0;
-        winSamples = sampleRate * 0.030;
-        phaseA = 0.0;
+        baseDelay = std::max(512.0, sampleRate * 0.016);
+        readDelay = baseDelay;
+        fadeDelay = baseDelay;
+        fading = false;
+        fadePos = 0;
+        fadeLen = 128;
+
         rTarget = 1.0;
         rSmooth = 1.0;
         wetGain = 0.0;
@@ -295,7 +300,7 @@ public:
         bool lowLatency = false;
         float correctionPct = 80.0f;
         float vibratoPct = 0.0f;
-        float retuneMs = 12.0f;
+        float retuneMs = 15.0f;
         float flexTunePct = 0.0f;
         int transposeSt = 0;
         bool formantOn = false;
@@ -310,28 +315,24 @@ public:
                        float* outL, float* outR,
                        int numSamples, const Params& p) {
         detector.setInputType(p.inputType);
-        const int hopSize = p.lowLatency ? 256 : 512;
+        const int hopSize = p.lowLatency ? 128 : 256;
 
-        // Fixed optimal window per voice profile keeps phaseA and phaseB strictly 180 deg apart
-        // so wA + wB == 1.0 always and delay wraps occur strictly when weight == 0.0 (zero clicks!)
-        double winSec = 0.030;
-        switch (p.inputType) {
-            case 0: winSec = p.lowLatency ? 0.018 : 0.024; break; // Soprano
-            case 2: winSec = p.lowLatency ? 0.028 : 0.038; break; // Low Male
-            case 4: winSec = p.lowLatency ? 0.032 : 0.042; break; // Bass Instrument
-            default: winSec = p.lowLatency ? 0.022 : 0.030; break; // Alto-Tenor / Instrument
-        }
-        winSamples = std::max(256.0, sampleRate * winSec);
-        const double baseDelay = 32.0;
+        // Safe single-voice bounds around current pitch period
+        const double maxT0 = static_cast<double>(detector.getTauMax());
+        const double minDelay = std::max(64.0, sampleRate * 0.002);
+        baseDelay = p.lowLatency
+            ? std::max(minDelay + 256.0, maxT0 * 0.85)
+            : std::max(minDelay + 512.0, maxT0 * 1.15);
+        const double maxDelay = std::min(static_cast<double>(RING_SIZE - 128), baseDelay + maxT0 * 1.8);
 
         const double dt = 1.0 / sampleRate;
+        // Tight, responsive retune smoothing (0 ms = instant hard-tune snap)
         const double alphaRetune = (p.retuneMs <= 0.5f)
             ? 1.0
             : (1.0 - std::exp(-dt / (static_cast<double>(p.retuneMs) * 0.001)));
-        const double alphaFade = 1.0 - std::exp(-dt / 0.010);
+        const double alphaFade = 1.0 - std::exp(-dt / 0.006);
         const double lfoInc = (kTwoPi * 5.5) / sampleRate;
 
-        // Update throat / formant high-shelf filter only when changed
         const double targetTiltDb = p.formantOn ? ((static_cast<double>(p.throatPct) - 100.0) * 0.10) : 0.0;
         if (std::abs(targetTiltDb - lastThroatGainDb) > 0.05) {
             lastThroatGainDb = targetTiltDb;
@@ -360,21 +361,19 @@ public:
 
                 if (voiced && rawFreqHz > 0.0) {
                     if (!wasVoiced) {
-                        // Reset median history on fresh note onset to prevent stale pitch glide
                         freqHist.fill(rawFreqHz);
                         freqHistIdx = 0;
                         smoothT0 = sampleRate / std::max(25.0, rawFreqHz);
                         wasVoiced = true;
                     }
-                    // 3-frame median filter eliminates single-frame pitch glitches
                     freqHist[static_cast<size_t>(freqHistIdx)] = rawFreqHz;
                     freqHistIdx = (freqHistIdx + 1) % 3;
                     const double a = freqHist[0], b = freqHist[1], c = freqHist[2];
                     double freqHz = std::max(std::min(a, b), std::min(std::max(a, b), c));
                     if (freqHz <= 0.0) freqHz = rawFreqHz;
 
-                    currentT0 = sampleRate / std::max(25.0, freqHz);
-                    smoothT0 += 0.35 * (currentT0 - smoothT0);
+                    currentT0 = std::max(24.0, std::min(maxT0, sampleRate / std::max(25.0, freqHz)));
+                    smoothT0 += 0.30 * (currentT0 - smoothT0);
 
                     const double inCents = freqToCents(freqHz, p.tuningHz);
                     const auto snap = findNearestScaleTarget(inCents, p.rootIndex, p.halfFlat, cellStates, centOffsets);
@@ -425,34 +424,68 @@ public:
             const double totalCents = corrCents + static_cast<double>(p.transposeSt) * 100.0 + vibCents;
             const double rTotal = std::max(0.5, std::min(2.0, std::pow(2.0, totalCents / 1200.0)));
 
-            // Dual-tap phase-locked delay-line pitch shifter
-            // phaseB is ALWAYS locked at exactly 180 deg from phaseA -> wA + wB == 1.0 identically,
-            // and each tap ONLY wraps when its Hann weight is strictly 0.0 (mathematically click-free).
+            // Single playhead advance (rateDiff = 1 - rTotal)
             const double rateDiff = 1.0 - rTotal;
-            phaseA += rateDiff / winSamples;
-            if (phaseA >= 1.0) phaseA -= 1.0;
-            else if (phaseA < 0.0) phaseA += 1.0;
+            readDelay += rateDiff;
+            if (fading) fadeDelay += rateDiff;
 
-            const double phaseB = (phaseA >= 0.5) ? (phaseA - 0.5) : (phaseA + 0.5);
+            // Only perform a pitch-synchronous single-period splice when readDelay nears bounds
+            // AND we are not already crossfading -> ONE single clear voice at all times!
+            if (!fading) {
+                const double period = std::max(48.0, std::min(maxT0, smoothT0));
+                if (readDelay < minDelay + 16.0) {
+                    // Pitching UP: jump backward (increase delay) by 1 phase-matched period
+                    const double bestP = findPhaseMatchedPeriod(readDelay, period, +1.0);
+                    fadeDelay = readDelay;
+                    readDelay = std::min(maxDelay, readDelay + bestP);
+                    fading = true;
+                    fadePos = 0;
+                    fadeLen = std::max(32, std::min(192, static_cast<int>(std::round(period * 0.35))));
+                } else if (readDelay > maxDelay - 16.0) {
+                    // Pitching DOWN: jump forward (decrease delay) by 1 phase-matched period
+                    const double bestP = findPhaseMatchedPeriod(readDelay, period, -1.0);
+                    fadeDelay = readDelay;
+                    readDelay = std::max(minDelay, readDelay - bestP);
+                    fading = true;
+                    fadePos = 0;
+                    fadeLen = std::max(32, std::min(192, static_cast<int>(std::round(period * 0.35))));
+                }
+            }
 
-            const double delayA = std::max(8.0, std::min(static_cast<double>(RING_SIZE - 16), baseDelay + phaseA * winSamples));
-            const double delayB = std::max(8.0, std::min(static_cast<double>(RING_SIZE - 16), baseDelay + phaseB * winSamples));
+            // Clamp safely
+            readDelay = std::max(8.0, std::min(static_cast<double>(RING_SIZE - 16), readDelay));
+            fadeDelay = std::max(8.0, std::min(static_cast<double>(RING_SIZE - 16), fadeDelay));
 
-            const double wA = 0.5 * (1.0 - std::cos(kTwoPi * phaseA));
-            const double wB = 1.0 - wA;
+            const double rIdxMain = static_cast<double>(writePtr) - readDelay;
+            double yWetL = readCubic(ringL, rIdxMain);
+            double yWetR = readCubic(ringR, rIdxMain);
 
-            const double rIdxA = static_cast<double>(writePtr) - delayA;
-            const double rIdxB = static_cast<double>(writePtr) - delayB;
+            if (fading) {
+                const double rIdxOld = static_cast<double>(writePtr) - fadeDelay;
+                const double oldL = readCubic(ringL, rIdxOld);
+                const double oldR = readCubic(ringR, rIdxOld);
 
-            double yWetL = wA * readCubic(ringL, rIdxA) + wB * readCubic(ringL, rIdxB);
-            double yWetR = wA * readCubic(ringR, rIdxA) + wB * readCubic(ringR, rIdxB);
+                // Smooth raised-cosine crossfade (~1.5 - 4 ms)
+                const double t = static_cast<double>(fadePos) / static_cast<double>(fadeLen);
+                const double wNew = 0.5 * (1.0 - std::cos(3.14159265358979323846 * t));
+                const double wOld = 1.0 - wNew;
+                yWetL = wNew * yWetL + wOld * oldL;
+                yWetR = wNew * yWetR + wOld * oldR;
+
+                if (++fadePos >= fadeLen) {
+                    fading = false;
+                }
+            }
 
             if (p.formantOn && std::abs(lastThroatGainDb) > 0.05) {
                 yWetL = throatShelf.processL(static_cast<float>(yWetL));
                 yWetR = throatShelf.processR(static_cast<float>(yWetR));
             }
 
-            const int dryIdx = (writePtr - static_cast<int>(baseDelay)) & RING_MASK;
+            // Full wet during active pitch correction (no dry double-voice!);
+            // when bypassed/unvoiced, smoothly switch using the exact same ring buffer position
+            const double alignDelay = p.bypass ? baseDelay : readDelay;
+            const int dryIdx = (writePtr - static_cast<int>(alignDelay)) & RING_MASK;
             const double yDryL = ringL[static_cast<size_t>(dryIdx)];
             const double yDryR = ringR[static_cast<size_t>(dryIdx)];
 
@@ -474,6 +507,33 @@ public:
     }
 
 private:
+    // Searches ±20% around the estimated pitch period for the best waveform phase match
+    // so the splice lines up crest-to-crest (no phase glitch, no double-voice!)
+    double findPhaseMatchedPeriod(double curDelay, double nomPeriod, double dir) const {
+        const int searchHalf = std::max(8, std::min(64, static_cast<int>(nomPeriod * 0.20)));
+        const int corrLen = std::max(24, std::min(96, static_cast<int>(nomPeriod * 0.50)));
+        const int curBase = static_cast<int>(std::llround(static_cast<double>(writePtr) - curDelay));
+
+        double bestScore = -1e18;
+        int bestOffset = 0;
+
+        for (int off = -searchHalf; off <= searchHalf; off += 2) {
+            const int candShift = static_cast<int>(std::llround(dir * (nomPeriod + off)));
+            const int candBase = curBase - candShift;
+            double dot = 0.0;
+            for (int k = 0; k < corrLen; k += 2) {
+                const float a = detRing[static_cast<size_t>((curBase - k) & RING_MASK)];
+                const float b = detRing[static_cast<size_t>((candBase - k) & RING_MASK)];
+                dot += static_cast<double>(a) * b;
+            }
+            if (dot > bestScore) {
+                bestScore = dot;
+                bestOffset = off;
+            }
+        }
+        return std::max(32.0, nomPeriod + static_cast<double>(bestOffset));
+    }
+
     static inline double readCubic(const std::vector<float>& ring, double idxF) {
         const int base = static_cast<int>(std::floor(idxF));
         const double frac = idxF - static_cast<double>(base);
@@ -496,8 +556,10 @@ private:
     std::array<uint8_t, 24> cellStates{};
     std::array<int8_t, 24> centOffsets{};
     bool voiced = false, wasVoiced = false;
-    double currentT0 = 218.0, smoothT0 = 218.0, winSamples = 1440.0;
-    double phaseA = 0.0;
+    double currentT0 = 218.0, smoothT0 = 218.0;
+    double baseDelay = 768.0, readDelay = 768.0, fadeDelay = 768.0;
+    bool fading = false;
+    int fadePos = 0, fadeLen = 128;
     double rTarget = 1.0, rSmooth = 1.0;
     double wetGain = 0.0, lfoPhase = 0.0;
     double lastThroatGainDb = 0.0;
